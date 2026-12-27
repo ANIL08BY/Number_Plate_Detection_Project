@@ -4,6 +4,7 @@ import os
 os.environ["YOLO_CONFIG_DIR"] = "/tmp/Ultralytics"
 
 import re
+import urllib.request
 import cv2
 import joblib
 import numpy as np
@@ -24,6 +25,10 @@ st.set_page_config(
 # Hugging Face Model Hub depo kimliği
 HF_REPO_ID = "Anl08By/Number_Plate_Detection_Project"
 LOCAL_MODEL_DIR = "saved_models_number_plate"
+HAAR_PLATE_XML_URL = (
+    "https://raw.githubusercontent.com/opencv/opencv/4.x/"
+    "data/haarcascades/haarcascade_russian_plate_number.xml"
+)
 
 
 def resolve_artifact_path(filename):
@@ -32,7 +37,7 @@ def resolve_artifact_path(filename):
     if os.path.exists(local_candidate):
         return local_candidate
 
-    # 1. Klasör olarak sürükle-bırak yüklemelerinde oluşan alt klasör yolu (örn. saved_models_face_mask/dosya)
+    # 1. Klasör olarak sürükle-bırak yüklemelerinde oluşan alt klasör yolu
     try:
         return hf_hub_download(repo_id=HF_REPO_ID, filename=f"{LOCAL_MODEL_DIR}/{filename}")
     except Exception:
@@ -51,6 +56,32 @@ def resolve_artifact_path(filename):
             return hf_hub_download(repo_id=HF_REPO_ID, filename=rfile)
 
     return hf_hub_download(repo_id=HF_REPO_ID, filename=f"{LOCAL_MODEL_DIR}/{filename}")
+
+
+def load_optional_plate_cascade():
+    """OpenCV sürümünde CascadeClassifier mevcutsa yükler; OpenCV 5.x ortamında None döndürerek Canny kontur moduna geçer."""
+    if not hasattr(cv2, "CascadeClassifier"):
+        return None
+
+    xml_path = ""
+    if hasattr(cv2, "data") and hasattr(cv2.data, "haarcascades"):
+        candidate = os.path.join(cv2.data.haarcascades, "haarcascade_russian_plate_number.xml")
+        if os.path.exists(candidate):
+            xml_path = candidate
+
+    if not xml_path:
+        xml_path = "/tmp/haarcascade_russian_plate_number.xml"
+        if not os.path.exists(xml_path):
+            try:
+                urllib.request.urlretrieve(HAAR_PLATE_XML_URL, xml_path)
+            except Exception:
+                return None
+
+    if xml_path and os.path.exists(xml_path):
+        cascade = cv2.CascadeClassifier(xml_path)
+        if not cascade.empty():
+            return cascade
+    return None
 
 
 @st.cache_resource(show_spinner="YOLO11n plaka modeli ve EasyOCR motoru yükleniyor...")
@@ -77,9 +108,7 @@ def load_anpr_resources():
     os.makedirs("/tmp/EasyOCR", exist_ok=True)
     reader = easyocr.Reader(ocr_langs, gpu=False, model_storage_directory="/tmp/EasyOCR")
 
-    cascade_path = cv2.data.haarcascades + "haarcascade_russian_plate_number.xml"
-    plate_cascade = cv2.CascadeClassifier(cascade_path)
-
+    plate_cascade = load_optional_plate_cascade()
     return yolo_detector, reader, config, plate_cascade
 
 
@@ -91,13 +120,14 @@ def clean_plate_string(raw_texts):
 
 
 def detect_classic_opencv_boxes(image_bgr, plate_cascade):
-    """Klasik Haar Cascade ve Canny dörtgen kontur analiziyle plaka kutusu adaylarını döndürür."""
+    """Klasik Haar Cascade (mevcutsa) ve Canny dörtgen kontur analiziyle plaka kutusu adaylarını döndürür."""
     gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
     boxes = []
 
-    detected = plate_cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(40, 15))
-    for (x, y, w, h) in detected:
-        boxes.append((int(x), int(y), int(x + w), int(y + h), 0.50))
+    if plate_cascade is not None:
+        detected = plate_cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(40, 15))
+        for (x, y, w, h) in detected:
+            boxes.append((int(x), int(y), int(x + w), int(y + h), 0.50))
 
     if len(boxes) == 0:
         filtered = cv2.bilateralFilter(gray, 11, 17, 17)
@@ -140,7 +170,6 @@ def run_anpr_pipeline(image_rgb, detector, ocr_reader, plate_cascade, method, co
         if crop_rgb.size == 0:
             continue
 
-        # OCR doğruluğu için gri tonlama ve bikübik büyütme
         crop_gray = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2GRAY)
         crop_upscaled = cv2.resize(
             crop_gray,
@@ -185,7 +214,7 @@ with st.sidebar:
         "Tespit Yöntemi",
         [
             "YOLO11n Derin Öğrenme + EasyOCR (Önerilen)",
-            "Klasik OpenCV (Haar + Canny Kontur) + EasyOCR"
+            "Klasik OpenCV (Canny Kontur / Haar) + EasyOCR"
         ]
     )
     default_conf = float(anpr_cfg.get("conf_thresh", 0.35))
